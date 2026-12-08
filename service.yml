@@ -1,0 +1,280 @@
+name: vault
+title: Vault
+guidance: GUIDANCE.md
+icon: vault
+type: service
+# One Vault server on one volume with integrated (Raft) storage.
+scalable: false
+
+labels:
+- vault
+- secrets
+
+options:
+- version: '2.2'
+  tag: '2.2.2'
+  default: true
+
+endpoints:
+- name: vault
+  ports:
+  - name: http
+    number: 8200
+    protocol: http
+    main: true
+    routeDefaults:
+      https_redirect: 'true'
+
+tokens:
+# Unlocks Vault's unseal key, which is kept on the volume only XOR'ed with this
+# token. If it changes, Vault stays sealed and the data can't be read.
+- name: seal_key
+  generate:
+    regex: '[0-9a-f]{64}'
+
+settings:
+- name: admin-password
+  title: Admin password
+  description: Password of the admin user, at least 16 characters. Used only
+    when the first deployment sets up Vault; change it in Vault afterwards.
+  required: true
+  secret: true
+  var: ADMIN_PASSWORD
+  validation:
+    minLength: 16
+
+env:
+- name: SEAL_KEY
+  value: '{{seal_key}}'
+  secret: true
+# The vault CLI in the container talks to the local server.
+- name: VAULT_ADDR
+  value: http://127.0.0.1:8200
+
+volumes:
+- name: data
+  title: Vault data
+  size: 5
+  helm:
+    labels: persistence.labels
+    values:
+    - name: persistence.enabled
+      value: true
+    - name: persistence.existingClaim
+      value: '{{volumes.data.claim}}'
+    - name: persistence.size
+      value: '{{volumes.data.size}}Gi'
+
+configs:
+- name: config
+  title: Vault server configuration
+  configContent: |
+    ui            = true
+    disable_mlock = true
+    api_addr      = "http://127.0.0.1:8200"
+    cluster_addr  = "https://127.0.0.1:8201"
+
+    # TLS ends at the Wodby route; inside the cluster Vault speaks plain HTTP.
+    listener "tcp" {
+      address         = "0.0.0.0:8200"
+      cluster_address = "127.0.0.1:8201"
+      tls_disable     = true
+    }
+
+    storage "raft" {
+      path    = "/vault/data/raft"
+      node_id = "vault"
+    }
+  filepath: /vault/config/wodby.hcl
+
+helm:
+  name: wodby
+  source: oci://registry-1.docker.io/wodby/stateful
+  chart: oci://registry-1.docker.io/wodby/stateful
+  version: 0.4.0
+  valueMappings:
+    replicas: replicaCount
+    nameOverride: nameOverride
+    fullnameOverride: fullnameOverride
+    serviceAccountName: serviceAccount.name
+    serviceAccountCreate: serviceAccount.create
+    strategy: updateStrategy
+    minReady: minReadySeconds
+    shutdownGracePeriod: terminationGracePeriodSeconds
+  values:
+  - name: containerName
+    value: vault
+  # Initializes Vault on the first start, unseals it on every start and sets up
+  # the admin user, the key/value engine and the audit log, next to the server.
+  # dumb-init, as in the image's own entrypoint, forwards signals and reaps
+  # processes.
+  - name: command
+    value:
+    - /usr/bin/dumb-init
+    - /bin/sh
+    - -c
+    - |
+      set -eu
+      umask 077
+      # Vault has no unseal key you can choose and no setup from its configuration,
+      # so this script does both around the server: it initializes Vault on the
+      # first start, unseals it on every start, and sets up the admin user, the
+      # key/value engine and the audit log. The server is the process the pod runs;
+      # this script works next to it through the local API.
+      state=/vault/data/wodby
+      key_file="$state/unseal-key"
+      done_file="$state/configured"
+      mkdir -p /vault/data/raft "$state"
+
+      log() { echo "wodby-setup: $*"; }
+
+      # The unseal key is kept on the volume only XOR'ed with the seal key Wodby
+      # generated (SEAL_KEY), so the volume alone can't unseal Vault.
+      xor_hex() {
+        a=$1 b=$2 out='' i=0
+        while [ "$i" -lt 64 ]; do
+          out="$out$(printf '%02x' $(( 0x$(echo "$a" | cut -c$((i + 1))-$((i + 2))) ^ 0x$(echo "$b" | cut -c$((i + 1))-$((i + 2))) )))"
+          i=$((i + 2))
+        done
+        echo "$out"
+      }
+
+      json_field() { tr -d ' \n' | sed -n "s/.*\"$1\":\"\{0,1\}\([^\",]*\)\"\{0,1\}[,}].*/\1/p"; }
+
+      # Runs from a loop that retries it, where set -e doesn't apply, so every step
+      # returns on failure.
+      configure() {
+        vault policy write admin - >/dev/null <<'EOF' || return 1
+      path "*" {
+        capabilities = ["create", "read", "update", "patch", "delete", "list", "sudo"]
+      }
+      EOF
+        vault auth list -format=json | grep -q '"userpass/"' ||
+          vault auth enable userpass >/dev/null || return 1
+        printf '%s' "$ADMIN_PASSWORD" |
+          vault write auth/userpass/users/admin password=- token_policies=admin >/dev/null || return 1
+        vault secrets list -format=json | grep -q '"secret/"' ||
+          vault secrets enable -path=secret -version=2 kv >/dev/null || return 1
+        vault audit list -format=json | grep -q '"stdout/"' ||
+          vault audit enable -path=stdout file file_path=stdout >/dev/null || return 1
+        touch "$done_file" || return 1
+        log "set up the admin user, the key/value engine at secret/ and the audit log"
+      }
+
+      setup() {
+        until vault status -format=json >/tmp/status 2>/dev/null || [ "$?" -eq 2 ]; do sleep 1; done
+        if grep -q '"initialized": false' /tmp/status; then
+          if [ "${#ADMIN_PASSWORD}" -lt 16 ]; then
+            log "the admin password setting must have at least 16 characters; Vault was not initialized"
+            return 1
+          fi
+          init=$(vault operator init -key-shares=1 -key-threshold=1 -format=json)
+          key=$(echo "$init" | tr -d ' \n' | sed -n 's/.*"unseal_keys_hex":\["\([0-9a-f]*\)"\].*/\1/p')
+          xor_hex "$key" "$SEAL_KEY" >"$key_file.tmp"
+          mv "$key_file.tmp" "$key_file"
+          VAULT_TOKEN=$(echo "$init" | json_field root_token)
+          log "initialized Vault"
+        elif [ ! -s "$key_file" ]; then
+          log "Vault is initialized but its stored unseal key is missing; it stays sealed"
+          return 1
+        else
+          key=$(xor_hex "$(cat "$key_file")" "$SEAL_KEY")
+          VAULT_TOKEN=''
+        fi
+        if ! vault operator unseal -format=json "$key" | grep -q '"sealed": false'; then
+          log "could not unseal Vault: the seal key token is not the one Vault was set up with"
+          return 1
+        fi
+        log "unsealed Vault"
+        [ -f "$done_file" ] && return 0
+        if [ -z "$VAULT_TOKEN" ]; then
+          # Only the first start has a root token, and none is kept. Vault answers,
+          # but without the admin user, so the volume has to start empty again.
+          log "the first setup did not finish; delete the environment and create it again"
+          return 1
+        fi
+        export VAULT_TOKEN
+        tries=1
+        until configure; do
+          [ "$tries" -lt 5 ] || return 1
+          tries=$((tries + 1))
+          sleep 5
+        done
+        vault token revoke -self >/dev/null
+      }
+
+      # In a subshell of its own so that set -e stops it at the first failed step.
+      (
+        trap '[ "$?" -eq 0 ] || log "setup failed; Vault stays sealed or partly set up until the next start"' EXIT
+        setup
+      ) &
+      exec vault server -config=/vault/config/wodby.hcl
+  - name: containerPorts
+    value:
+    - name: http
+      containerPort: 8200
+      protocol: TCP
+  - name: headlessService.enabled
+    value: false
+  - name: persistence.mountPath
+    value: /vault/data
+  - name: podSecurityContext
+    value:
+      fsGroup: 1000
+      fsGroupChangePolicy: OnRootMismatch
+  - name: securityContext
+    value:
+      allowPrivilegeEscalation: false
+      runAsNonRoot: true
+      runAsUser: 100
+      runAsGroup: 1000
+  # sys/health answers 200 only when Vault is initialized and unsealed.
+  - name: startupProbe
+    value:
+      httpGet:
+        path: /v1/sys/health
+        port: http
+      failureThreshold: 60
+      periodSeconds: 5
+  - name: readinessProbe
+    value:
+      httpGet:
+        path: /v1/sys/health
+        port: http
+      periodSeconds: 10
+      timeoutSeconds: 5
+  # A sealed server isn't fixed by a restart, so liveness checks only that the
+  # server answers.
+  - name: livenessProbe
+    value:
+      httpGet:
+        path: /v1/sys/health?sealedcode=200&uninitcode=200
+        port: http
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+workloads:
+- name: main
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: '{{helm.release}}'
+  kind: statefulset
+  primary: true
+  helm:
+    labels: podLabels
+    annotations: podAnnotations
+    volumes: extraVolumes
+  containers:
+  - name: vault
+    image: hashicorp/vault
+    resources:
+      request:
+        cpu: 20
+        memory: 64
+      limit:
+        memory: 512
+    helm:
+      resources: resources
+      env: envVars
+      mounts: extraVolumeMounts
