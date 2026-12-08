@@ -13,6 +13,7 @@ labels:
 options:
 - version: '2.2'
   tag: '2.2.2'
+  digest: sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6
   default: true
 
 endpoints:
@@ -35,8 +36,7 @@ tokens:
 settings:
 - name: admin-password
   title: Admin password
-  description: Password of the admin user, at least 16 characters. Used only
-    when the first deployment sets up Vault; change it in Vault afterwards.
+  description: Password of the admin user, at least 16 characters. Used only when the first deployment sets up Vault; change it in Vault afterwards.
   required: true
   secret: true
   var: ADMIN_PASSWORD
